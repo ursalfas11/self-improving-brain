@@ -58,18 +58,42 @@ def build_learned(v: Vault) -> dict:
             for k, m in model.items()}
 
 
-def recall_numbers(v: Vault, days: int = 30) -> dict:
+def recall_numbers(v: Vault, days: int = 30, since: str = "") -> dict:
+    """Recall in use: prompts, injections, how many of them were read (hits), notes read that recall did not offer
+    (finds). `since` (an ISO time) counts only what came after it: the window after a threshold step."""
     ev = [e for e in events.all_events(v)
-          if (days_since(e.get("t", "")) or 0) <= days and e.get("session") != "doctor"]
+          if (days_since(e.get("t", "")) or 0) <= days and e.get("session") != "doctor"
+          and str(e.get("t", "")) >= since]
     prompts = [e for e in ev if e.get("k") == "recall" and e.get("via") != "search"]
-    shown = [(e.get("session"), n) for e in prompts for n in e.get("notes", [])]
+    fam = _family_of(v)  # a part read after its note was offered is a hit: the parts are that note's text
+    shown = [(e.get("session"), fam(n)) for e in prompts for n in e.get("notes", [])]
     shown_set = set(shown)
-    reads = {(e.get("session"), e.get("note")) for e in ev if e.get("k") == "read"}
+    reads = {(e.get("session"), fam(e.get("note"))) for e in ev if e.get("k") == "read"}
     hits = len(shown_set & reads)
     finds = len({r for r in reads if r not in shown_set})
     return {"prompts": len(prompts), "injections": len(shown_set), "hits": hits, "finds": finds,
             "precision": round(hits / len(shown_set), 2) if shown_set else None,
             "fire_rate": round(sum(1 for e in prompts if e.get("notes")) / len(prompts), 2) if prompts else None}
+
+
+def _family_of(v: Vault):
+    """name -> the name of its family (Library.family); the name itself when the vault cannot be read."""
+    try:
+        from . import cache
+        lib = cache.library(v)
+    except Exception:  # noqa: BLE001 — the numbers must not fail on a vault that is being edited
+        return lambda name: name
+    if not any(n.meta.get("part_of") for n in lib.notes.values()):
+        return lambda name: name
+    memo: dict = {}
+
+    def fam(name):
+        if not isinstance(name, str):
+            return name
+        if name not in memo:
+            memo[name] = lib.family(name)
+        return memo[name]
+    return fam
 
 
 def session_count(v: Vault) -> int:
@@ -238,22 +262,97 @@ def lesson_health(v: Vault, lib: Library | None = None) -> list[dict]:
     return out
 
 
-def autotune(v: Vault) -> str | None:
-    """Raise the recall threshold when injections are mostly ignored, lower it when they land."""
-    r = recall_numbers(v)
-    if r["injections"] < 30 or r["precision"] is None:
+TUNE_UP, TUNE_DOWN = 1.15, 0.9   # one step: at most 15 % up or 10 % down ...
+TUNE_STEP_MAX = 1.5               # ... and never more than this many points in one night
+TUNE_BOUNDS = (2.0, 20.0)         # the night never sets it outside these
+TUNE_MIN = 30                     # injections before the threshold is judged at all
+TUNE_WATCH = 30                   # injections after a step before that step is judged
+TUNE_MISS_W = 0.25                # an injection nobody read costs a quarter of what a read one is worth
+TUNE_MARGIN = 0.02                # worth per prompt that may be lost to noise before a step counts as worse
+TUNE_REST_DAYS = 7                # after a step was taken back: no step the same way for this long
+TUNE_STATE = "autotune.json"
+
+
+def worth(r: dict) -> float | None:
+    """What recall is worth per prompt: a read injection counts 1, one nobody read costs TUNE_MISS_W. Per prompt,
+    not per injection: a higher threshold always raises the precision, but it is only worth it while it does not
+    cost more read notes than it saves unread ones."""
+    if not r.get("prompts"):
         return None
+    return round((r["hits"] - TUNE_MISS_W * (r["injections"] - r["hits"])) / r["prompts"], 3)
+
+
+def _resting(st: dict, way: str) -> bool:
+    rest = st.get("rest") if isinstance(st.get("rest"), dict) else {}
+    return rest.get("way") == way and str(rest.get("until", "")) > dt.date.today().isoformat()
+
+
+def autotune(v: Vault) -> str | None:
+    """Raise the recall threshold when injections are mostly ignored, lower it when they land, within guard rails:
+    TUNE_BOUNDS, at most TUNE_STEP_MAX points a night, one step at a time. Every step is a journal line (`brain
+    undo` takes it back and the night does not step that way for TUNE_REST_DAYS). A step is judged once
+    TUNE_WATCH injections came after it: if recall is worth less per prompt than before, the night takes it back
+    itself and rests in that direction."""
+    from . import journal
+    p = v.path("state", TUNE_STATE)
+    st = load_json(p, {})
+    st = st if isinstance(st, dict) else {}
     th = float(v.get("recall_threshold"))
+    last = st.get("last") if isinstance(st.get("last"), dict) else None
+    if last and not last.get("judged") and float(last.get("to", -1)) == th:
+        after = recall_numbers(v, since=str(last.get("t", "")))
+        if after["injections"] < TUNE_WATCH:
+            return None  # still watching the last step: no new one on top of it
+        now, was = worth(after), last.get("worth")
+        if now is not None and was is not None and now < float(was) - TUNE_MARGIN:
+            back = float(last["from"])
+            v.set("recall_threshold", back)
+            e = journal.log(v, "tune", before=th, after=back, auto=True, way="up" if back > th else "down",
+                            why=f"the step to {th} made recall worth less per prompt ({was} → {now} over "
+                                f"{after['injections']} injections): taken back")
+            last["judged"] = "taken back"
+            st["rest"] = {"way": "up" if th > back else "down",
+                          "until": (dt.date.today() + dt.timedelta(days=TUNE_REST_DAYS)).isoformat(), "by": e["id"]}
+            save_json(p, st)
+            return f"recall threshold {th} -> {back} (taken back: worth per prompt {was} → {now})"
+        last["judged"] = "kept"
+        save_json(p, st)
+    r = recall_numbers(v)
+    if r["injections"] < TUNE_MIN or r["precision"] is None:
+        return None
     new = th
     if r["precision"] < 0.35:
-        new = th * 1.15
+        new = min(th * TUNE_UP, th + TUNE_STEP_MAX)
     elif r["precision"] > 0.7 and (r["fire_rate"] or 0) < 0.3:
-        new = th * 0.9
-    new = round(min(20.0, max(2.0, new)), 2)
-    if new == th:
+        new = max(th * TUNE_DOWN, th - TUNE_STEP_MAX)
+    new = round(min(TUNE_BOUNDS[1], max(TUNE_BOUNDS[0], new)), 2)
+    way = "up" if new > th else "down"
+    if new == th or _resting(st, way):
         return None
     v.set("recall_threshold", new)
+    e = journal.log(v, "tune", before=th, after=new, way=way,
+                    why=f"precision {r['precision']:.0%} over {r['injections']} injections")
+    st["last"] = {"t": e["t"], "from": th, "to": new, "worth": worth(r), "id": e["id"]}
+    save_json(p, st)
     return f"recall threshold {th} -> {new} (precision {r['precision']:.0%} over {r['injections']} injections)"
+
+
+def undo_tune(v: Vault, e: dict) -> str:
+    """`brain undo` of a threshold step (called by journal.undo): the old value, and no step that way for a while."""
+    cur = float(v.get("recall_threshold"))
+    if cur != float(e.get("after", -1)):
+        raise ValueError(f"the recall threshold is {cur} now, not {e.get('after')} — set it with `brain config`")
+    v.set("recall_threshold", float(e["before"]))
+    p = v.path("state", TUNE_STATE)
+    st = load_json(p, {})
+    st = st if isinstance(st, dict) else {}
+    way = e.get("way") or ("up" if float(e["after"]) > float(e["before"]) else "down")
+    st["rest"] = {"way": way, "until": (dt.date.today() + dt.timedelta(days=TUNE_REST_DAYS)).isoformat(),
+                  "by": e.get("id")}
+    if isinstance(st.get("last"), dict) and st["last"].get("id") == e.get("id"):
+        st["last"]["judged"] = "undone"
+    save_json(p, st)
+    return f"recall threshold {e['before']} again; the night does not step {way} for {TUNE_REST_DAYS} days"
 
 
 def refresh_cache(v: Vault) -> None:

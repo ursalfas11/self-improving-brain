@@ -15,6 +15,8 @@ treats as red. Two things went wrong with a plain red/green:
   new_causes(a, b)       what is red in `b` that was not red in `a`
   book(v, res)           the last gate result of a night, nights in a row
   streak_lines(v)        the long-lived red as lines for the status, doctor and review
+  lock_line(res)         a red gate before the steps locks the night's learning (nightly._run): why, in one line
+  session_line(v)        from STARTUP red nights on, every new session says so (hooks.session_start)
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ from .util import load_json, now_iso, save_json, today
 
 STATE = "gate-red.json"
 STREAK = 2  # this many nights in a row: a finding of its own
+STARTUP = 3  # this many: every new session says it, because the learning has been locked as long
 CAUSES = (
     ("secret", r"possible secret"),
     ("dead_link", r"dead link"),
@@ -93,3 +96,20 @@ def streak_lines(v: Vault) -> list[str]:
     cs = [c for c in st.get("causes") or ["other"] if isinstance(c, str)]
     return [f"The vault has had MUST findings for {st['nights']} nights in a row (since {st.get('since', '?')}; "
             f"{', '.join(cs)}): {FIX.get(cs[0] if cs else 'other', FIX['other'])} → brain lint"]
+
+
+def lock_line(res: dict) -> str:
+    """The night found the vault red before its steps: no rule is learned, sharpened, joined or promoted tonight."""
+    cs = [c for c in res.get("causes") or ["other"] if isinstance(c, str)] or ["other"]
+    return (f"learning locked tonight: the vault gate is red ({', '.join(cs)}); "
+            f"{FIX.get(cs[0], FIX['other'])} → brain lint")
+
+
+def session_line(v: Vault) -> str:
+    """From STARTUP red nights in a row on: one line for the start of every session, until the gate is green."""
+    st = load_json(v.path("state", STATE), {})
+    if not isinstance(st, dict) or int(st.get("nights") or 0) < STARTUP:
+        return ""
+    cs = [c for c in st.get("causes") or ["other"] if isinstance(c, str)] or ["other"]
+    return (f"🧠 brain: the vault gate has been red for {st['nights']} nights (since {st.get('since', '?')}; "
+            f"{', '.join(cs)}), so nothing new is learned: {FIX.get(cs[0], FIX['other'])} → brain lint")

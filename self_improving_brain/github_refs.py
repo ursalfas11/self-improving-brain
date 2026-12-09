@@ -45,6 +45,12 @@ OPEN = re.compile(
     r"(?<![\w-])(?:offen(?:e[rnsm]?)?\b|open\b|wartet\b|warten\s+auf\b|waiting\b|awaiting\b|pending\b"
     r"|ausstehend\b|steht\s+(?:noch\s+)?aus\b|(?:im|in)\s+review\b|draft\b|entwurf\b|wip\b"
     r"|in\s+arbeit\b|in\s+progress\b)", re.I)
+# "open" that describes another noun: "api#1 hat offene Fragen", "api#1 has open questions" says nothing about api#1
+# itself. German marks the noun by its capital, English needs the nouns named. Only after the first reference of a
+# clause: before it ("Offene Punkte: api#1, api#2") the word still speaks for the references that follow.
+ATTRIBUTIVE = re.compile(r"offen(?:e[rnsm]?)\s+[*_`„\"]*(?!(?:PRs?|Pull|Issues?|Tickets?|MRs?|Merge|Reviews?)\b)[A-ZÄÖÜ]"
+                         r"|(?i:open\s+(?:questions?|points?|items?|tasks?|todos?|topics?|ends?|decisions?|problems?"
+                         r"|threads?|comments?)\b)")
 DONE = re.compile(
     r"\bgemergt\b|\bgemerged\b|\bmerged\b|\bzusammengeführt\b|\bgeschlossen\b|\bclosed\b|\berledigt\b|\bdone\b"
     r"|\bfertig\b|\blive\b|\bausgerollt\b|\bdeployed\b|\breleased\b|\bveröffentlicht\b|\babgeschlossen\b"
@@ -195,9 +201,10 @@ def open_at(line: str, start: int, end: int) -> str:
     if DONE.search(rest):
         return ""
     marks = [(m.start(), "unmerged" if NOT_MERGED.fullmatch(m.group(0)) else "open") for m in NOT_DONE.finditer(clause)]
-    marks += [(m.start(), "open") for m in OPEN.finditer(rest)]
     tokens = list(TOKEN_RX.finditer(clause))
     first = min([m.start() for m in tokens] + [start - a])
+    marks += [(m.start(), "open") for m in OPEN.finditer(rest)
+              if m.start() < first or not ATTRIBUTIVE.match(rest, m.start())]
     ends = sorted({m.end() for m in tokens} | {end - a})
     said = set()
     for pos, what in marks:

@@ -21,7 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import cache, events, handoff, nightly, trust
+from . import cache, events, gate, handoff, nightly, trust
 from .adapters import cli_name
 from .config import NotAVault, Vault, open_vault, user_config_path
 from .lint import lint_note
@@ -213,7 +213,7 @@ def session_start(v: Vault, payload: dict) -> dict:
     events.save_session_state(v, session, st)
     if source in ("", "startup") and session != "doctor" and nightly.overdue(v):
         _background(v, "nightly")
-    message = ("\n".join(x for x in (alarm_line(v), weekly_line(v)) if x)
+    message = ("\n".join(x for x in (gate.session_line(v), alarm_line(v), weekly_line(v)) if x)
                if source in ("", "startup") and session != "doctor" else "")
     return _out("SessionStart", "\n".join(lines), message=message)
 
