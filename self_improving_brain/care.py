@@ -8,7 +8,11 @@
                 themes.py): different → remembered and never reported again, the same → merged into one note,
                 and the other one points to it
   split         a note larger than lint.SPLIT_AT tokens moves its ## sections, word for word, into parts that
-                link back to it; the note stays the way in and lists them. No LLM; nothing may get lost
+                link back to it; the note stays the way in and lists them. A section too large for one part is
+                cut at its ### headings, then between list items and paragraphs (never inside a code block or a
+                callout), and the next piece starts with the section's heading and "(continued)". Links to a
+                section ([[note#Heading]]) in other notes are pointed at the part that holds it now. No LLM;
+                nothing may get lost. Up to SPLIT_MAX notes a night, the largest first
 
 Every fix is checked and rolled back when a check fails (no secret, no number, link, code or rule lost, no new
 MUST finding). Every fix is one journal line: `brain review` shows it, `brain undo` takes it back, and what you
@@ -31,8 +35,9 @@ from .util import days_since, load_json, save_json, short, slugify, terms, today
 MERGE_MAX = 6000     # characters per note: above that a merge is not safe to check, the pair stays as it is
 TRIES_MAX = 2        # failed attempts per finding, then it rests
 REST_DAYS = 30
-PART_TOKENS = 4500   # a part holds sections up to this size (a single larger section is a part of its own)
-SPLIT_MAX = 2        # notes split per night
+PART_TOKENS = 4500   # a part holds sections up to this size (a larger section is cut, see _cut)
+SPLIT_MAX = 6        # notes split per night, the largest first (a sibling vault cleared a backlog of 15 in 3 nights)
+CONTINUED = " (continued)"
 IDENT = re.compile(r"\[\[[^\]|#]+|`[^`\n]+`|https?://[^\s)>\]]+|#\d+|(?<![\w.,])\d[\d.,:]*\d|\b\d{2,}\b")
 FOOTER = re.compile(r"^\s*(Part of|Linked from|Merged into) \[\[[^\]]+\]\]")
 
@@ -294,6 +299,51 @@ def _sections(body: str) -> tuple[str, list[tuple[str, str]]]:
     return "\n".join(pre).rstrip(), [(t, "\n".join(x).strip("\n")) for t, x in parts]
 
 
+def _blocks(lines: list[str], starts) -> list[list[str]]:
+    """Cut lines where starts(line, previous) holds: never inside a code block, never before a callout line ('>')
+    or an indented line that continues the one before."""
+    out: list[list[str]] = [[]]
+    fence = False
+    for i, line in enumerate(lines):
+        if line.strip().startswith("```"):
+            fence = not fence
+        if out[-1] and not fence and not line.startswith((">", " ", "\t")) and starts(line, lines[i - 1] if i else ""):
+            out.append([])
+        out[-1].append(line)
+    return [b for b in out if b]
+
+
+def _cut(sections: list[tuple[str, str]], budget: int = PART_TOKENS) -> list[tuple[str, str]]:
+    """A section larger than a part is cut at its ### headings, and what is still too large between top-level list
+    items and paragraphs. Not a character changes; a piece after the first starts with the section's heading and
+    "(continued)", so the part it lands in reads from a heading."""
+    out = []
+    for title, text in sections:
+        if len(text) // 4 <= budget:
+            out.append((title, text))
+            continue
+        lines = text.split("\n")
+        head, rest = lines[0], lines[1:]
+        pieces: list[list[str]] = []
+        for blk in _blocks(rest, lambda l, _p: l.startswith("### ")):
+            if len("\n".join(blk)) // 4 <= budget:
+                pieces.append(blk)
+                continue
+            pieces += _blocks(blk, lambda l, p: l.startswith(("- ", "* ", "+ ")) or bool(re.match(r"\d+[.)] ", l))
+                              or bool(l.strip() and not p.strip()))
+        chunks: list[list[str]] = []
+        cur = [head]
+        for blk in pieces:
+            if len(cur) > 1 and len("\n".join(cur + blk)) // 4 > budget:
+                chunks.append(cur)
+                cur = [f"## {title}{CONTINUED}", ""]
+            cur = cur + blk
+        chunks.append(cur)
+        for i, c in enumerate(chunks):
+            out.append((title + (CONTINUED if i else ""), "\n".join(c).strip("\n")))
+    return out
+
+
 def _pack(sections: list[tuple[str, str]], budget: int = PART_TOKENS) -> list[list[tuple[str, str]]]:
     out: list[list[tuple[str, str]]] = []
     cur: list[tuple[str, str]] = []
@@ -310,14 +360,55 @@ def _pack(sections: list[tuple[str, str]], budget: int = PART_TOKENS) -> list[li
     return out
 
 
+def _plan(body: str, budget: int = PART_TOKENS) -> tuple[str, list[list[tuple[str, str]]]]:
+    """Body -> (text before the first section, [part]): sections cut and packed. When it all fits one part, it is
+    packed into two of about the same size (a note with one part would gain nothing)."""
+    pre, sections = _sections(body)
+    sections = _cut(sections, budget)
+    packs = _pack(sections, budget)
+    if len(packs) < 2 and len(sections) >= 2:
+        total = sum(len(x) // 4 for _, x in sections)
+        packs = _pack(sections, max(int(total / 2 * 1.1), max(len(x) // 4 for _, x in sections)))
+    return pre, packs
+
+
+def _fold_heading(t: str) -> str:
+    """A heading as a link anchor compares it, roughly: lower case, no punctuation."""
+    return re.sub(r"[^\w]+", " ", t.lower()).strip()
+
+
+def _relink(n: Note, files: dict, lib: Library) -> dict:
+    """Links to a section of the note ([[note#Heading]]) in other notes, pointed at the part that holds the heading
+    now. -> {path: (old text, new text)} of the notes that change."""
+    where: dict[str, str] = {}
+    for p, text in files.items():
+        for h in re.findall(r"(?m)^#{2,6}\s+(.+?)\s*$", text):
+            where.setdefault(_fold_heading(h), p.stem)
+    rx = re.compile(r"\[\[%s#([^\]|]+)(\|[^\]]*)?\]\]" % re.escape(n.name))
+    out = {}
+    for m in lib.notes.values():
+        if m.path == n.path or m.path in files:
+            continue
+        raw = m.path.read_text(encoding="utf-8")
+        if not rx.search(raw):
+            continue
+        new = rx.sub(lambda x: "[[%s#%s%s]]" % (where.get(_fold_heading(x.group(1)), n.name), x.group(1),
+                                               x.group(2) or ""), raw)
+        if new != raw:
+            out[m.path] = (raw, new)
+    return out
+
+
 def split_candidates(lib: Library, dirty: set[str] = frozenset()) -> list[Note]:
-    """Notes to split, largest first. Never a hub, a part, a note you are editing, or one that carries rules
-    (a rule stays where it is: its trust is tied to it)."""
+    """Notes to split, largest first: every one above SPLIT_AT that splits into two parts or more without changing
+    its text. A part counts too (its own parts point to it). Never a hub, a note you are editing, or one that
+    carries rules (a rule stays where it is: its trust is tied to it)."""
     out = []
     for n in lib.notes.values():
-        if n.is_hub or n.meta.get("part_of") or n.lessons or n.rel in dirty or n.tokens <= SPLIT_AT:
+        if n.is_hub or n.lessons or n.rel in dirty or n.tokens <= SPLIT_AT:
             continue
-        if len(_sections(n.body)[1]) >= 3:
+        pre, packs = _plan(n.body)
+        if len(packs) >= 2 and len(pre) // 4 < PART_TOKENS:
             out.append(n)
     return sorted(out, key=lambda n: -n.tokens)
 
@@ -327,8 +418,7 @@ def _split(v: Vault, n: Note, lib: Library) -> dict | None:
     check fails (the files are then as they were)."""
     raw = n.path.read_text(encoding="utf-8")
     head, body = _body_of(raw)
-    pre, sections = _sections(body)
-    packs = _pack(sections)
+    pre, packs = _plan(body)
     if len(packs) < 2:
         return None
     title = n.title or n.name
@@ -356,21 +446,30 @@ def _split(v: Vault, n: Note, lib: Library) -> dict | None:
     lost = before - after
     if lost:
         raise ValueError(f"the split would lose {sum(lost.values())} lines, e.g. {short(next(iter(lost)), 80)!r}")
-    must_before = _must_before(lib, [n])
+    relinked = _relink(n, files, lib)
+    linkers = [lib.find(p.stem) for p in relinked]
+    must_before = _must_before(lib, [n] + [x for x in linkers if x is not None])
     for p, text in files.items():
         atomic_write(p, text)
     atomic_write(n.path, main)
-    names = [n.name] + [p.stem for p in files]
+    for p, (_old, new) in relinked.items():
+        atomic_write(p, new)
+    names = [n.name] + [p.stem for p in files] + [x.name for x in linkers if x is not None]
     if _must(v, names) - must_before:
         atomic_write(n.path, raw)
         for p in files:
             p.unlink(missing_ok=True)
+        for p, (old, _new) in relinked.items():
+            atomic_write(p, old)
         raise ValueError("the split broke a link")
     rel = lambda p: p.relative_to(v.root).as_posix()  # noqa: E731
     return journal.log(v, "care", what="split", note=n.name, path=n.rel, before=raw, after=journal.sha(main),
                        parts=[{"path": rel(p), "sha": journal.sha(t)} for p, t in files.items()],
+                       relinked=[{"path": rel(p), "before": old, "sha": journal.sha(new)}
+                                 for p, (old, new) in relinked.items()],
                        why=f"~{n.tokens} tokens is too much to read whole; {len(files)} parts by its sections, "
-                           "text unchanged")
+                           "text unchanged" + (f"; links in {len(relinked)} notes point to the parts"
+                                                if relinked else ""))
 
 
 # --- the nightly step -----------------------------------------------------------------------
@@ -417,7 +516,8 @@ def run(v: Vault, think: bool = False) -> dict:
             e = _split(v, n, Library(v.root))
             if e:
                 split += 1
-                done(e, f"split {n.name}", [e["path"]] + [p["path"] for p in e["parts"]])
+                done(e, f"split {n.name}",
+                     [e["path"]] + [p["path"] for p in e["parts"]] + [p["path"] for p in e.get("relinked") or []])
         except (OSError, ValueError, KeyError, UnicodeError) as e:
             m = state.setdefault(f"split {n.name}", {"n": 0})
             m.update(n=int(m.get("n") or 0) + 1, t=today(), why=short(str(e), 160))
@@ -502,12 +602,15 @@ def undo(v: Vault, e: dict) -> str:
     if what == "split":
         p = v.root / e["path"]
         parts = [(v.root / x["path"], x.get("sha")) for x in e.get("parts") or []]
+        linked = [(v.root / x["path"], x.get("sha"), x.get("before", "")) for x in e.get("relinked") or []]
         if not p.exists() or journal.sha(p.read_text(encoding="utf-8")) != e.get("after") or any(
-                not q.exists() or journal.sha(q.read_text(encoding="utf-8")) != h for q, h in parts):
+                not q.exists() or journal.sha(q.read_text(encoding="utf-8")) != h for q, h, *_ in parts + linked):
             raise ValueError(f"{e['path']} or one of its parts changed since the split — edit them by hand")
         atomic_write(p, e["before"])
         for q, _h in parts:
             q.unlink()
+        for q, _h, old in linked:
+            atomic_write(q, old)
         return f"{e.get('note')} is one note again ({len(parts)} parts removed), and is not split a second time"
     p = v.root / e["path"]
     cur = p.read_text(encoding="utf-8") if p.exists() else None

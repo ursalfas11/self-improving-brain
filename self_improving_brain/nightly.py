@@ -23,10 +23,15 @@
   replay     past corrections against today's rules: would they have been caught?
   cache      rebuild the learned recall model
   dense      embed the notes with a local model (ollama + bge-m3), if there is one: recall finds meaning too
-  autotune   the recall threshold from its precision
+  autotune   the recall threshold from what recall is worth per prompt, in small steps with bounds; a step that
+             made it worth less is taken back (see metrics.autotune)
   index      regenerate INDEX.md, lint the vault (the vault gate: MUST findings, counted per night, see gate.py); then
              warm the recall cache for the first prompt of the day
   sync       git commit + pull --rebase + push (if the vault is a git repo with a remote)
+
+A red vault gate (MUST findings before the steps) locks the learning for that night: no rule is merged, adopted,
+sharpened, joined or promoted, and the threshold stays. Upkeep, measuring and the backup go on, and from the third
+red night every new session says so (gate.session_line).
 
 Every change it makes is in the journal: `brain review` shows it, `brain undo` takes it back.
 The LLM steps stop when the day's budget (`llm_budget_usd`, `llm_max_calls`) is used up.
@@ -106,6 +111,39 @@ def identity(root: Path) -> list[str]:
         ["-c", "user.name=brain", "-c", "user.email=brain@localhost"]
 
 
+# What a commit holds, for its title. "brain: sync" says nothing in `git log`, and neither does a file named after
+# the machine (the per-machine logs): a sibling vault titled its commits by file and 459 of 520 read
+# "brain: <machine> · <machine>". The title names the notes, then the kinds of data.
+DATA_KIND = (
+    (re.compile(r"^\.brain/events/[^/]+\.jsonl$"), "learning data"),
+    (re.compile(r"^\.brain/journal/[^/]+\.jsonl$"), "journal"),
+    (re.compile(r"^\.brain/inbox(?:/|\.jsonl$)"), "inbox"),
+    (re.compile(r"^\.brain/(?:drafts|rejected)(?:/|\.jsonl$)"), "rule drafts"),
+    (re.compile(r"^\.brain/trust/"), "trust ledger"),
+    (re.compile(r"^INDEX\.md$"), "index (INDEX.md)"),
+    (re.compile(r"^\.brain/self-improving-brain\.json$"), "settings"),
+    (re.compile(r"^\.brain/"), "brain data"),
+)
+TITLE_NOTES = 3  # notes named in a title, then "+n"
+
+
+def commit_title(message: str, files: list[str], machine: str = "") -> str:
+    """`<message> · <machine> · <what changed>`: the notes by name, then the kinds of data, never a file name
+    that only repeats the machine."""
+    from .util import host
+    notes, kinds = [], []
+    for f in files:
+        kind = next((k for rx, k in DATA_KIND if rx.match(f)), None)
+        if kind is None and f.endswith(".md"):
+            notes.append(Path(f).stem)
+        elif kind and kind not in kinds:
+            kinds.append(kind)
+    what = notes[:TITLE_NOTES] + ([f"+{len(notes) - TITLE_NOTES}"] if len(notes) > TITLE_NOTES else []) + kinds
+    if not what and files:
+        what = ["other files"]
+    return " · ".join(x for x in (message, machine or host(), ", ".join(what)) if x)[:160]
+
+
 def _commit(v: Vault, message: str) -> str:
     """Commit what the brain may commit. '' when that worked, else the problem."""
     if v.get("git_owned"):
@@ -113,7 +151,8 @@ def _commit(v: Vault, message: str) -> str:
     else:  # a repo the brain joined: notes and brain state only, never your other files
         git(v, "add", "-A", "--", "*.md", *[p for p in (".brain", ".gitignore") if (v.root / p).exists()])
     if git(v, "diff", "--cached", "--quiet").returncode != 0:
-        c = git(v, *identity(v.root), "commit", "-q", "-m", message)
+        files = [f for f in git(v, "diff", "--cached", "--name-only").stdout.splitlines() if f.strip()]
+        c = git(v, *identity(v.root), "commit", "-q", "-m", commit_title(message, files))
         if c.returncode != 0:
             out = (c.stdout + c.stderr).strip()
             return ("the secret scan stopped the commit: " if "secret" in out.lower() else "commit failed: ") + short(out, 160)
@@ -268,6 +307,13 @@ def _run(v: Vault, quick: bool) -> dict:
         gate_before = gate.measure(v)
     except Exception as e:  # noqa: BLE001
         s["gate_before"] = f"error: {type(e).__name__}: {e}"[:300]
+    # A red gate locks the learning: a rule learned, sharpened or promoted on a vault that is not sound would be
+    # learned from that state (in the sibling vault: five red nights, and a new rule adopted all the same).
+    # Upkeep, measuring and the backup go on: they are what can make it green again.
+    locked = bool(gate_before and gate_before.get("red")) and not quick
+    if locked:
+        s["locked"] = {"causes": gate_before.get("causes") or [], "line": gate_before.get("line", "")}
+        rep["attention"].append(gate.lock_line(gate_before))
     step("learn", lambda: learn.scan(v))
     think = llm.available(v) and not quick
     if think:
@@ -280,25 +326,27 @@ def _run(v: Vault, quick: bool) -> dict:
         step("outcomes", lambda: outcomes.run(v, think))
     if think:
         step("judge", lambda: learn.judge(v))
-        step("merge", lambda: learn.merge(v))  # the same rule in other words, before the adoption counts sessions
+        if not locked:
+            step("merge", lambda: learn.merge(v))  # the same rule in other words, before the adoption counts sessions
     if not quick:
         # rules an agent wrote: backed by your own words they count, without evidence they are taken back. Before
         # the adoption, so the confirmed ones are part of what it sees. Nothing waits for you.
         step("settle", lambda: trust.settle(v, think))
-    step("adopt", lambda: learn.adopt(v))
+    if not locked:
+        step("adopt", lambda: learn.adopt(v))
     if not quick:  # before distill, so a line that fell behind GitHub is corrected in the same night
         step("github", lambda: freshness.run(v))
     if think:
         step("extract", lambda: extract.run(v))
         step("distill", lambda: distill.auto(v, limit=int(v.get("distill_max"))))
-    if think:
+    if think and not locked:
         from . import answers
         step("answers", lambda: answers.sharpen(v))  # always rules the answer check finds broken again and again
-    if not quick and v.get("autoguard"):
+    if not quick and v.get("autoguard") and not locked:
         step("autoguard", lambda: autoguard.run(v, think))
     step("curate", lambda: curate.run(v))
     step("care", lambda: care.run(v, think))
-    if think:
+    if think and not locked:
         step("themes", lambda: themes.run(v, think))
     if not quick:
         from . import replay
@@ -307,7 +355,8 @@ def _run(v: Vault, quick: bool) -> dict:
     if v.get("search_fuzzy") and v.get("search_dense"):  # local embeddings, only if ollama has the model
         from . import cache, dense
         step("dense", lambda: dense.build(v, cache.library(v)))
-    step("autotune", lambda: metrics.autotune(v))
+    if not locked:
+        step("autotune", lambda: metrics.autotune(v))
     step("index_changed", lambda: maplib.write(v))
 
     def _lint():
@@ -379,6 +428,8 @@ def summary(rep: dict) -> str:
              f"{len(th.get('joined') or [])} rule{'s' * (len(th.get('joined') or []) != 1)} joined" if th.get("joined") else "",
              f"{oc['drafts']} lesson draft{'s' * (oc['drafts'] != 1)} from outcomes" if oc.get("drafts") else "",
              "backed up" if str(s.get("sync", "")).startswith("synced") else ""]
+    if isinstance(s.get("locked"), dict):  # first: it says why the rest is quiet
+        parts.insert(0, "learning locked (vault gate red: " + ", ".join(s["locked"].get("causes") or ["other"]) + ")")
     t = str(rep.get("t", ""))
     when = t[11:16] if days_since(t[:10]) in (0, 1) else day_label(t)
     paused = " · the day's budget was used up, the rest waits" if str(rep.get("llm_error", "")).startswith(

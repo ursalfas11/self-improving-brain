@@ -378,6 +378,19 @@ class Library:
     def resolve(self, link: str) -> Note | None:
         return self.notes.get(link) or self.notes.get(self.by_stem.get(link.lower(), ""), None)
 
+    def family(self, name: str) -> str:
+        """The note a split note's parts belong to: `part_of`, followed up to the note that is not a part (a part
+        that was split again points to its part). A note that is no part is its own family."""
+        seen = {name}
+        n = self.notes.get(name)
+        while n is not None and n.meta.get("part_of"):
+            up = self.resolve(str(n.meta["part_of"]).strip())
+            if up is None or up.name in seen:
+                break
+            seen.add(up.name)
+            n = up
+        return n.name if n is not None else name
+
     def lessons(self, retired: bool = False) -> list[Lesson]:
         """Active lessons; retired=True includes the ones the brain (or you) retired."""
         return [l for n in self.notes.values() for l in n.lessons if retired or not l.retired]

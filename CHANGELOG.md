@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### The night guards itself
+- **A red gate locks the learning.** When the vault has MUST findings before the night's steps, no rule is merged,
+  adopted, sharpened, joined or promoted and the recall threshold stays; upkeep, measuring and the backup go on.
+  The report and `brain` say why, and from the third red night in a row every new session says so too.
+- **The recall threshold moves within guard rails.** At most 15 % up or 10 % down and never more than 1.5 points a
+  night, within 2 to 20, one step at a time. Each step is a journal line (`tune`; `brain undo` restores the old
+  value and the night does not step that way for a week). Once 30 injections came after a step, it is judged by
+  what recall is worth per prompt (a read injection counts 1, an unread one costs a quarter): a step that made it
+  worth less is taken back by the night itself.
+- **Commit titles say what changed:** `brain: sync · <machine> · <notes>, <kinds of data>` instead of `brain: sync`.
+- **Large notes split further.** Up to six notes a night; a section larger than a part is cut at its `###` headings,
+  then between list items and paragraphs (never inside a code block or a callout), and continues under its heading
+  with "(continued)"; a note that fits one part is split into two of about the same size; parts that are still too
+  large split again. Links to a section (`[[note#Heading]]`) in other notes follow it to its part, and `brain undo`
+  puts them back too.
+- **A split note ranks as one.** Recall and search show one member of a family (the note and its parts) per query,
+  and a part read after its note was offered counts as a hit.
+- "api#1 has open questions" no longer reads as "api#1 is open" (German and English).
+
 ### Learning from what happens
 - **Outcomes.** The night now also learns from what happened after the agent's work: a CI run that turned red on a
   pull request one of your sessions opened, a revert or a fix right after the merge, a change request, a failing

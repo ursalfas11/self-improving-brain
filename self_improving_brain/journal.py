@@ -24,6 +24,9 @@ needs to be undone (append-only and one file per machine, so syncing the vault n
              replay against your real sessions
   unguard    that guard asked in vain (you let it   undo: the guard again
              through) and went back to its form
+  tune       the recall threshold moved one step,   undo: the old value, and no step that way for a
+             or a step that made recall worth less  week (metrics.autotune)
+             was taken back
 
 `brain review` lists the last two weeks, `brain undo <n>` takes one back. You have a veto, not a duty.
 """
@@ -116,6 +119,9 @@ def describe(e: dict) -> tuple[str, str, str]:
         return "guard lifted", f"{e.get('lesson', '')} › {e.get('rule', '')}", e.get("why", "")
     if k == "discard":
         return "taken back", e.get("rule", ""), f"an agent wrote it; {e.get('why', '')}"
+    if k == "tune":
+        return ("threshold taken back" if e.get("auto") else "threshold"), \
+            f"recall threshold {e.get('before')} → {e.get('after')}", e.get("why", "")
     return k or "?", "", ""
 
 
@@ -222,6 +228,9 @@ def undo(v: Vault, ref: str) -> str:
     elif kind in ("guard", "unguard"):
         from . import autoguard
         msg = autoguard.undo(v, e)
+    elif kind == "tune":
+        from . import metrics
+        msg = metrics.undo_tune(v, e)
     elif kind == "discard":  # you want the lesson after all: the callout that was taken back returns
         from . import trust
         p = v.root / str(e.get("path") or "")

@@ -9,6 +9,10 @@ Four signals, all local (the last two are fused onto the BM25 scale, see fuzzy.p
      1/sqrt(degree*degree) so heavily linked stubs do not pull in everything.
   4. Fuzzy: character 4-grams find word forms, compounds and typos that BM25 misses; optionally dense vectors
      from a local embedding model (never a service).
+
+A split note and its parts are one family (Library.family) and rank as one: the best member stands for it, the
+second best adds like a second section does. Otherwise the parts of one large note, which link to each other,
+would fill the few places recall has, and the short note that lists them would rank on its list alone.
 """
 from __future__ import annotations
 
@@ -110,6 +114,7 @@ class Index:
         if fuzzy and self.fuzzy is not None:
             self._fuse(query, scores, why, dense)
 
+        _fold_families(self.lib, scores)
         hits = []
         for name, s in sorted(scores.items(), key=lambda x: -x[1]):
             n = self.lib.notes[name]
@@ -138,6 +143,41 @@ class Index:
                 why.setdefault(n, "fuzzy")
         except Exception:  # noqa: BLE001 — fail open
             pass
+
+
+def _fold_families(lib: Library, scores: dict) -> None:
+    """One entry per family in `scores`: the best member keeps the family's place, the second best adds 0.2 of its
+    score, the others leave. A vault without split notes is not changed."""
+    fam: dict[str, list[str]] = {}
+    for name in scores:
+        n = lib.notes.get(name)
+        if n is not None and (n.meta.get("part_of") or name in _parents(lib)):
+            fam.setdefault(lib.family(name), []).append(name)
+    for members in fam.values():
+        if len(members) < 2:
+            continue
+        members.sort(key=lambda m: -scores[m])
+        scores[members[0]] += 0.2 * scores[members[1]]
+        for m in members[1:]:
+            del scores[m]
+
+
+def _parents(lib: Library) -> set[str]:
+    """Names of the notes that have parts (cached on the library: it is built once per vault state)."""
+    got = getattr(lib, "_parents", None)
+    if got is None:
+        got = set()
+        for n in lib.notes.values():
+            up = n.meta.get("part_of")
+            if up:
+                r = lib.resolve(str(up).strip())
+                if r is not None:
+                    got.add(r.name)
+        try:
+            lib._parents = got  # type: ignore[attr-defined]
+        except AttributeError:
+            pass
+    return got
 
 
 def learned_model(v: Vault, max_age_s: int = 3600) -> dict:
